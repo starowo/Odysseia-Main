@@ -29,6 +29,12 @@ def test_unpunish_commands_are_not_under_punish_group():
     assert "发送私聊" in groups
 
 
+def test_split_commands_default_to_moderators_only():
+    split = {"解除处罚", "身份组管理", "频道管理", "子区管理", "清理", "发送私聊"}
+    defaults = {c.name: c.default_permissions for c in AdminCommands.__cog_app_commands__ if c.name in split}
+    assert defaults == dict.fromkeys(split, discord.Permissions(moderate_members=True))
+
+
 @pytest.fixture
 def ctx(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

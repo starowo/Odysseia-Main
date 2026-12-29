@@ -113,7 +113,8 @@ class AdminCommands(commands.Cog):
     
     # Discord 只能按顶层指令设置可见范围，所以按用途拆成多个顶层指令组：
     # 隐藏处罚指令时，解除处罚和日常管理指令仍可单独保留。
-    # default_permissions 只决定未在「整合」里配置时谁能看到，执行权限仍由 is_admin / is_senior_admin 判断。
+    # 默认都要「超时成员」权限，也就是管理组才看得到；default_permissions 只管未在「整合」里配置时谁能看到，
+    # 执行权限仍由 is_admin / is_senior_admin 判断。
     admin = app_commands.Group(name="管理", description="处罚成员（禁言、踢出、永封、永封审查）")
     unpunish = app_commands.Group(
         name="解除处罚", description="解封、解除禁言、撤销处罚",
@@ -121,19 +122,19 @@ class AdminCommands(commands.Cog):
     )
     role_manage = app_commands.Group(
         name="身份组管理", description="添加、移除、批量转移身份组",
-        default_permissions=discord.Permissions(manage_roles=True),
+        default_permissions=discord.Permissions(moderate_members=True),
     )
     channel_manage = app_commands.Group(
         name="频道管理", description="编辑、移动频道",
-        default_permissions=discord.Permissions(manage_channels=True),
+        default_permissions=discord.Permissions(moderate_members=True),
     )
     thread_manage_group = app_commands.Group(
         name="子区管理", description="子区线程管理",
-        default_permissions=discord.Permissions(manage_threads=True),
+        default_permissions=discord.Permissions(moderate_members=True),
     )
     cleanup = app_commands.Group(
         name="清理", description="批量删除消息、一键删帖",
-        default_permissions=discord.Permissions(manage_messages=True),
+        default_permissions=discord.Permissions(moderate_members=True),
     )
     
     @commands.Cog.listener()
