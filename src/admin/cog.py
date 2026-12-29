@@ -111,7 +111,31 @@ class AdminCommands(commands.Cog):
         self._config_cache = {}
         self._config_cache_mtime = None
     
-    admin = app_commands.Group(name="管理", description="管理员专用命令")
+    # Discord 只能按顶层指令设置可见范围，所以按用途拆成多个顶层指令组：
+    # 隐藏处罚指令时，解除处罚和日常管理指令仍可单独保留。
+    # 默认都要「超时成员」权限，也就是管理组才看得到；default_permissions 只管未在「整合」里配置时谁能看到，
+    # 执行权限仍由 is_admin / is_senior_admin 判断。
+    admin = app_commands.Group(name="管理", description="处罚成员（禁言、踢出、永封、永封审查）")
+    unpunish = app_commands.Group(
+        name="解除处罚", description="解封、解除禁言、撤销处罚",
+        default_permissions=discord.Permissions(moderate_members=True),
+    )
+    role_manage = app_commands.Group(
+        name="身份组管理", description="添加、移除、批量转移身份组",
+        default_permissions=discord.Permissions(moderate_members=True),
+    )
+    channel_manage = app_commands.Group(
+        name="频道管理", description="编辑、移动频道",
+        default_permissions=discord.Permissions(moderate_members=True),
+    )
+    thread_manage_group = app_commands.Group(
+        name="子区管理", description="子区线程管理",
+        default_permissions=discord.Permissions(moderate_members=True),
+    )
+    cleanup = app_commands.Group(
+        name="清理", description="批量删除消息、一键删帖",
+        default_permissions=discord.Permissions(moderate_members=True),
+    )
     
     @commands.Cog.listener()
     async def on_ready(self):
@@ -373,7 +397,7 @@ class AdminCommands(commands.Cog):
             return json.load(f), path
 
     # ---- 添加/移除身份组 ----
-    @admin.command(name="身份组", description="添加/移除身份组")
+    @role_manage.command(name="增减", description="添加/移除身份组")
     @app_commands.describe(
         member="成员",
         action="操作",
@@ -422,7 +446,7 @@ class AdminCommands(commands.Cog):
         await interaction.followup.send(f"✅ 已{action}身份组 {role.mention} {member.mention}", ephemeral=True)
 
     # ---- 批量删除消息 ----
-    @admin.command(name="批量删除消息", description="在当前频道，从指定消息开始到指定消息结束，删除全部消息")
+    @cleanup.command(name="批量删除消息", description="在当前频道，从指定消息开始到指定消息结束，删除全部消息")
     @app_commands.describe(
         start_message="开始消息链接",
         end_message="结束消息链接"
@@ -550,7 +574,7 @@ class AdminCommands(commands.Cog):
         await interaction.followup.send(f"✅ 已删除 {deleted} 条消息", ephemeral=True)
 
     # ---- 批量转移身份组 ----
-    @admin.command(name="批量转移身份组", description="给具有指定身份组的成员添加新身份组，可选是否移除原身份组")
+    @role_manage.command(name="批量转移", description="给具有指定身份组的成员添加新身份组，可选是否移除原身份组")
     @app_commands.describe(
         source_role="需要转移的原身份组",
         target_role="要添加的新身份组",
@@ -627,7 +651,8 @@ class AdminCommands(commands.Cog):
                 continue
         await interaction.edit_original_response(content=f"✅ 已对 {affected} 名成员完成身份组转移")
 
-    @admin.command(name="发送私聊", description="发送私聊")
+    @app_commands.command(name="发送私聊", description="以管理组名义私聊成员")
+    @app_commands.default_permissions(moderate_members=True)
     @app_commands.describe(
         member="要发送私聊的成员",
         message="要发送的消息",
@@ -1473,8 +1498,111 @@ class AdminCommands(commands.Cog):
             success_message += "\n(⚠️ 发送私信失败，用户可能已关闭私信)"
         await interaction.followup.send(success_message, ephemeral=True)
 
+    # ---- 解封 / 解除禁言（按成员，不需要处罚ID） ----
+    def _find_punish_records(self, guild_id: int, user_id: int, punish_type: str) -> List[dict]:
+        """查找某成员在本服务器的处罚记录。禁言只返回还没到期的。"""
+        found = []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for path in (pathlib.Path("data") / "punish" / str(guild_id)).glob("*.json"):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    record = json.load(f)
+                if record.get("type") != punish_type or int(record["user_id"]) != user_id:
+                    continue
+                if punish_type == "mute":
+                    start = datetime.datetime.fromisoformat(record["timestamp"])
+                    if start + datetime.timedelta(seconds=record.get("duration") or 0) <= now:
+                        continue
+                found.append({**record, "id": path.stem})
+            except Exception as e:
+                if self.logger:
+                    self.logger.warning(f"读取处罚记录失败: {path}, 错误: {e}")
+        return found
+
+    async def _finish_unpunish(self, interaction, title: str, user_id: int, records: List[dict], reason: str):
+        """删除对应处罚记录，同步到其他服务器并公示。"""
+        guild = interaction.guild
+        sync_cog = self.bot.get_cog("ServerSyncCommands")
+        for record in records:
+            (pathlib.Path("data") / "punish" / str(guild.id) / f"{record['id']}.json").unlink(missing_ok=True)
+            if sync_cog:
+                await sync_cog.sync_revoke_punishment(guild, record["id"], interaction.user, reason)
+
+        embed = discord.Embed(title=title, color=discord.Color.green())
+        embed.add_field(name="成员", value=f"<@{user_id}> ({user_id})")
+        embed.add_field(name="管理员", value=interaction.user.mention)
+        embed.add_field(name="原因", value=reason, inline=False)
+        if records:
+            embed.set_footer(text="处罚ID: " + ", ".join(record["id"] for record in records))
+        channel_id = self.get_guild_config("punish_announce_channel_id", guild.id, 0)
+        announce_channel = guild.get_channel(int(channel_id)) if channel_id else None
+        log_channel_id = self.get_guild_config("moderation_log_channel_id", guild.id, 0)
+        log_channel = guild.get_channel_or_thread(int(log_channel_id)) if log_channel_id else None
+        try:
+            if announce_channel:
+                await send_punishment_announcement(
+                    self.bot, guild.id, announce_channel, from_sync=False,
+                    get_config=self.get_guild_config, embed=embed,
+                )
+            if log_channel:
+                await log_channel.send(embed=embed)
+        except Exception as e:
+            if self.logger:
+                self.logger.warning(f"发送解除处罚公示失败: {e}")
+
+    @unpunish.command(name="解封", description="按成员解除封禁，不需要处罚ID")
+    @app_commands.describe(user="要解封的人（不在服务器里，直接粘贴用户ID）", reason="原因，会写进公示")
+    @app_commands.rename(user="成员", reason="原因")
+    @is_senior_admin()
+    @guild_only()
+    async def unban_user(self, interaction: discord.Interaction, user: discord.User, reason: str):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        try:
+            await guild.unban(discord.Object(id=user.id), reason=f"解封 by {interaction.user}: {reason}"[:512])
+        except discord.NotFound:
+            await interaction.followup.send("❌ 该用户不在本服务器的封禁名单里", ephemeral=True)
+            return
+        except discord.Forbidden:
+            await interaction.followup.send("❌ 无权限解除封禁", ephemeral=True)
+            return
+        records = self._find_punish_records(guild.id, user.id, "ban")
+        await self._finish_unpunish(interaction, "🔓 解除封禁", user.id, records, reason)
+        note = "" if records else "\n没有找到处罚记录，只解除了本服务器的封禁，其他服务器需要分别解封。"
+        await interaction.followup.send(f"✅ 已解封 <@{user.id}>{note}", ephemeral=True)
+
+    @unpunish.command(name="解除禁言", description="按成员解除禁言，不需要处罚ID；该次禁言附带的警告会一起撤销")
+    @app_commands.describe(member="要解除禁言的成员", reason="原因，会写进公示")
+    @app_commands.rename(member="成员", reason="原因")
+    @is_senior_admin()
+    @guild_only()
+    async def unmute_member(self, interaction: discord.Interaction, member: discord.Member, reason: str):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if not member.is_timed_out():
+            await interaction.followup.send("❌ 该成员当前没有被禁言", ephemeral=True)
+            return
+        records = self._find_punish_records(guild.id, member.id, "mute")
+        try:
+            await member.timeout(None, reason=f"解除禁言 by {interaction.user}: {reason}"[:512])
+            # 本服记录的警告天数字段是 warn，从其他服务器同步来的是 warn_days
+            if any((record.get("warn") or record.get("warn_days") or 0) > 0 for record in records):
+                warned_role_id = self.get_guild_config("warned_role_id", guild.id, 0)
+                warned_role = guild.get_role(int(warned_role_id)) if warned_role_id else None
+                if warned_role and warned_role in member.roles:
+                    sync_cog = self.bot.get_cog("ServerSyncCommands")
+                    if sync_cog:
+                        sync_cog._mark_guard(guild.id, member.id, warned_role.id, "remove")
+                    await member.remove_roles(warned_role, reason="解除禁言，撤销附带的警告")
+        except discord.Forbidden:
+            await interaction.followup.send("❌ 无权限解除禁言或移除警告身份组", ephemeral=True)
+            return
+        await self._finish_unpunish(interaction, "🔊 解除禁言", member.id, records, reason)
+        note = "" if records else "\n没有找到处罚记录，只解除了本服务器的禁言，其他服务器需要分别处理。"
+        await interaction.followup.send(f"✅ 已解除 {member.mention} 的禁言{note}", ephemeral=True)
+
     # ---- 撤销处罚 ----
-    @admin.command(name="撤销处罚", description="按ID撤销处罚")
+    @unpunish.command(name="撤销处罚", description="按ID撤销处罚")
     @app_commands.describe(punish_id="处罚ID", reason="原因（可选）")
     @is_senior_admin()
     @guild_only()
@@ -1578,7 +1706,7 @@ class AdminCommands(commands.Cog):
             await interaction.followup.send("❌ 撤销处罚时发生错误，请检查处罚ID是否正确", ephemeral=True)
 
     # ---- 撤销永封审查 ----
-    @admin.command(name="撤销永封审查", description="按审查ID撤销一个正在进行的永封审查")
+    @unpunish.command(name="撤销永封审查", description="按审查ID撤销一个正在进行的永封审查")
     @app_commands.describe(punish_id="审查ID", reason="撤销原因", attachment="附件（可选）")
     @app_commands.rename(punish_id="审查id", reason="撤销原因", attachment="附件")
     @is_admin()
@@ -1692,7 +1820,7 @@ class AdminCommands(commands.Cog):
             )
 
     # ---- 频道管理 ----
-    @admin.command(name="频道管理", description="编辑频道属性")
+    @channel_manage.command(name="编辑", description="编辑频道属性")
     @app_commands.describe(
         channel="要编辑的频道",
         new_name="新名称(可选)",
@@ -1770,7 +1898,7 @@ class AdminCommands(commands.Cog):
             await interaction.followup.send("❌ 无修改权限", ephemeral=True)
 
     # ---- 移动频道 ----
-    @admin.command(name="移动频道", description="移动频道到指定分类或相对位置")
+    @channel_manage.command(name="移动", description="移动频道到指定分类或相对位置")
     @app_commands.describe(
         channel="要移动的频道",
         category="目标分类（可选）",
@@ -1877,7 +2005,7 @@ class AdminCommands(commands.Cog):
                 self.logger.error(f"移动频道错误: {e}")
 
     # ---- 一键删帖 ----
-    @admin.command(name="一键删帖", description="一键删除某成员发布的全部帖子")
+    @cleanup.command(name="一键删帖", description="一键删除某成员发布的全部帖子")
     @app_commands.describe(member="要删除帖子的成员ID", channel="要删除帖子的频道")
     @app_commands.rename(member="成员id", channel="频道")
     @is_senior_admin()
@@ -2007,7 +2135,6 @@ class AdminCommands(commands.Cog):
             self.logger.info(f"一键删帖完成: 用户{member_id}，共删除{len(deleted)}个帖子，操作者: {interaction.user.id}")
 
     # ---- 子区管理 ----
-    thread_manage_group = app_commands.Group(name="子区管理", description="子区线程管理", parent=admin)
     @thread_manage_group.command(name="解锁", description="解锁线程")
     @app_commands.describe(thread="要解锁的子区（留空则为当前子区）")
     @app_commands.rename(thread="子区")
